@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using Expansions.Serenity;
 using UnityEngine;
 
 namespace OV100_ExoAtmoLock
@@ -27,6 +28,252 @@ namespace OV100_ExoAtmoLock
         public float rs25BurnoutDelay = 1.5f;
 
         private float rs25CutoffTimer = 0f;
+        private float armLabelTimer = 0f;
+
+        public override void OnStart(StartState state)
+        {
+            base.OnStart(state);
+            UpdateArmButtonLabel();
+        }
+
+        private List<Part> GetShipParts()
+        {
+            if (HighLogic.LoadedSceneIsFlight && vessel != null)
+                return vessel.parts;
+            if (HighLogic.LoadedSceneIsEditor && EditorLogic.fetch != null && EditorLogic.fetch.ship != null)
+                return EditorLogic.fetch.ship.parts;
+            return null;
+        }
+
+        private static bool HasServoAncestor(Part p)
+        {
+            Part cur = p != null ? p.parent : null;
+            int guard = 0;
+            while (cur != null && guard++ < 64)
+            {
+                if (cur.FindModuleImplementing<BaseServo>() != null)
+                    return true;
+                cur = cur.parent;
+            }
+            return false;
+        }
+
+        private void CollectArmParts(List<Part> allParts, out List<BaseServo> servos, out List<Part> tips, out List<Part> armSegments)
+        {
+            servos = new List<BaseServo>();
+            tips = new List<Part>();
+            armSegments = new List<Part>();
+            if (allParts == null)
+                return;
+
+            for (int i = 0; i < allParts.Count; i++)
+            {
+                Part p = allParts[i];
+                if (p == null)
+                    continue;
+
+                List<BaseServo> found = p.FindModulesImplementing<BaseServo>();
+                if (found != null && found.Count > 0)
+                {
+                    for (int j = 0; j < found.Count; j++)
+                    {
+                        if (found[j] != null)
+                            servos.Add(found[j]);
+                    }
+                    continue;
+                }
+
+                if (HasServoAncestor(p))
+                {
+                    armSegments.Add(p);
+                    string nm = p.partInfo != null && p.partInfo.name != null ? p.partInfo.name.ToLowerInvariant() : "";
+                    if ((p.children == null || p.children.Count == 0) || nm.Contains("lee"))
+                    {
+                        tips.Add(p);
+                    }
+                }
+            }
+        }
+
+        private static bool IsArmCurrentlyLocked(List<BaseServo> servos, List<Part> tips)
+        {
+            for (int i = 0; i < servos.Count; i++)
+            {
+                if (servos[i] != null && servos[i].servoIsLocked)
+                    return true;
+            }
+            for (int i = 0; i < tips.Count; i++)
+            {
+                if (tips[i] != null && tips[i].autoStrutMode != Part.AutoStrutMode.Off)
+                    return true;
+            }
+            return false;
+        }
+
+        private void UpdateArmButtonLabel()
+        {
+            if (Events == null || Events["ToggleArmLock"] == null)
+                return;
+
+            List<Part> allParts = GetShipParts();
+            CollectArmParts(allParts, out List<BaseServo> servos, out List<Part> tips, out _);
+
+            if (HighLogic.LoadedSceneIsFlight && servos.Count == 0)
+            {
+                Events["ToggleArmLock"].active = false;
+                return;
+            }
+
+            Events["ToggleArmLock"].active = true;
+            if (servos.Count == 0)
+            {
+                Events["ToggleArmLock"].guiName = "机械臂：未检测到关节";
+            }
+            else
+            {
+                bool locked = IsArmCurrentlyLocked(servos, tips);
+                Events["ToggleArmLock"].guiName = locked
+                    ? "机械臂：已锁死 [点击解锁]"
+                    : "机械臂：已解锁 [点击锁死]";
+            }
+        }
+
+        [KSPAction("一键切换机械臂锁止")]
+        public void ToggleArmLockAction(KSPActionParam param)
+        {
+            ToggleArmLock();
+        }
+
+        [KSPEvent(guiActive = true, guiActiveEditor = true, guiName = "机械臂：切换锁止")]
+        public void ToggleArmLock()
+        {
+            List<Part> allParts = GetShipParts();
+            CollectArmParts(allParts, out List<BaseServo> servos, out List<Part> tips, out List<Part> armSegments);
+
+            if (servos.Count == 0)
+            {
+                ScreenMessages.PostScreenMessage(
+                    "[OV-100 飞控] 当前飞船未检测到机械臂关节",
+                    3.5f,
+                    ScreenMessageStyle.UPPER_CENTER);
+                UpdateArmButtonLabel();
+                return;
+            }
+
+            bool locked = IsArmCurrentlyLocked(servos, tips);
+            if (locked)
+            {
+                // 1. Release tips and downstream non-servo segments first
+                for (int i = 0; i < armSegments.Count; i++)
+                {
+                    Part seg = armSegments[i];
+                    if (seg == null) continue;
+                    seg.autoStrutMode = Part.AutoStrutMode.Off;
+                    if (HighLogic.LoadedSceneIsFlight)
+                    {
+                        seg.ReleaseAutoStruts();
+                        seg.UpdateAutoStrut();
+                    }
+                }
+
+                // 2. Unlock all servos cleanly
+                for (int i = 0; i < servos.Count; i++)
+                {
+                    BaseServo s = servos[i];
+                    if (s == null) continue;
+                    if (s.part != null)
+                    {
+                        s.part.autoStrutMode = Part.AutoStrutMode.Off;
+                        if (HighLogic.LoadedSceneIsFlight)
+                        {
+                            s.part.ReleaseAutoStruts();
+                            s.part.UpdateAutoStrut();
+                        }
+                    }
+                    if (HighLogic.LoadedSceneIsFlight)
+                        s.DisengageServoLock();
+                    else
+                        s.servoIsLocked = false;
+                }
+
+                Debug.Log($"[OV100_ExoAtmoLock] Unlocked robotic arm ({servos.Count} servos, {tips.Count} tips)");
+                ScreenMessages.PostScreenMessage(
+                    $"[OV-100 机械臂] 已一键解锁（{servos.Count} 个关节自由 + 末端加固已解除）",
+                    4.0f,
+                    ScreenMessageStyle.UPPER_CENTER);
+            }
+            else
+            {
+                // 1. Lock all servos first (keep servo autostrut Off so joint locks apply cleanly)
+                int busyCount = 0;
+                for (int i = 0; i < servos.Count; i++)
+                {
+                    BaseServo s = servos[i];
+                    if (s == null) continue;
+                    if (s.part != null)
+                    {
+                        s.part.autoStrutMode = Part.AutoStrutMode.Off;
+                        s.part.rigidAttachment = true;
+                        if (HighLogic.LoadedSceneIsFlight)
+                        {
+                            s.part.ReleaseAutoStruts();
+                            s.part.UpdateAutoStrut();
+                        }
+                    }
+                    if (HighLogic.LoadedSceneIsFlight)
+                    {
+                        if (!s.EngageServoLock())
+                            busyCount++;
+                    }
+                    else
+                    {
+                        s.servoIsLocked = true;
+                    }
+                }
+
+                // 2. Rigidly clamp arm tips to Root hull
+                for (int i = 0; i < tips.Count; i++)
+                {
+                    Part tip = tips[i];
+                    if (tip == null) continue;
+                    tip.rigidAttachment = true;
+                    tip.autoStrutMode = Part.AutoStrutMode.Root;
+                    if (HighLogic.LoadedSceneIsFlight)
+                        tip.UpdateAutoStrut();
+                }
+
+                Debug.Log($"[OV100_ExoAtmoLock] Locked robotic arm ({servos.Count} servos, {tips.Count} tips, busy={busyCount})");
+                if (busyCount == 0)
+                {
+                    ScreenMessages.PostScreenMessage(
+                        $"[OV-100 机械臂] 已一键锁死（{servos.Count} 个关节锁定 + {tips.Count} 个末端 Root 加固）",
+                        4.0f,
+                        ScreenMessageStyle.UPPER_CENTER);
+                }
+                else
+                {
+                    ScreenMessages.PostScreenMessage(
+                        $"[OV-100 机械臂] 末端已 Root 加固，{busyCount} 个关节仍在运动（静止后可再点一次完全锁死）",
+                        4.5f,
+                        ScreenMessageStyle.UPPER_CENTER);
+                }
+            }
+
+            UpdateArmButtonLabel();
+        }
+
+        public void Update()
+        {
+            if (!HighLogic.LoadedSceneIsFlight && !HighLogic.LoadedSceneIsEditor)
+                return;
+
+            armLabelTimer += Time.unscaledDeltaTime;
+            if (armLabelTimer >= 0.5f)
+            {
+                armLabelTimer = 0f;
+                UpdateArmButtonLabel();
+            }
+        }
 
         [KSPEvent(guiActive = true, guiName = "手动解锁 RS-25 矢量", active = false)]
         public void ManualUnlockRS25()
