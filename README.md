@@ -1,0 +1,24 @@
+# OV100_ExoAtmoLock
+
+KSP 1.12.5 轻量零依赖插件，**仅挂载于 SOCK `OV-100` 驾驶舱（`benjee10_shuttle_forwardFuselage`）**，在大气层外自动锁定机翼控制面与熄火后的 RS-25 主发动机矢量，再入大气层时仅恢复机翼控制面。
+
+## 功能特点
+- **严格限定 OV-100 座舱**：通过 `ModuleManager` 仅向 `benjee10_shuttle_forwardFuselage` 注入模块，不影响其他飞船。
+- **机翼控制面（`ModuleControlSurface`，含 AtmosphereAutopilot 兼容）**：
+  - 进入大气层外时自动备份每个舵面原有的 Pitch/Yaw/Roll 激活状态并全部锁定。
+  - 再入大气层时按 `500 m` / 气压迟滞精准恢复原状态。
+- **RS-25 主发动机矢量（绝不碰 AJ-10 OMS）**：
+  - 大气层外爬升段（如 85 → 110 km MECO 前）只要 RS-25 仍在燃烧就不会误锁。
+  - 熄火持续 `1.5s` 后自动锁定全部 RS-25 矢量（`gimbalLock = true`）。
+  - **再入大气层时保持 RS-25 锁定不自动恢复**（PAW 面板额外提供 `手动解锁 RS-25 矢量` 应急按钮）。
+- **完整存档持久化**：锁定状态与原舵面掩码均写入存档，在轨读档不丢状态。
+
+## 依赖
+- ModuleManager（仅用于向 `benjee10_shuttle_forwardFuselage` 注入模块）
+- 无 Harmony 或其他第三方 DLL 依赖
+
+## 安装
+将 `GameData/OV100_ExoAtmoLock` 复制到 KSP 安装目录的 `GameData/` 下即可。
+
+## 许可证
+[STARM Noncommercial License 1.0](LICENSE)（仅覆盖本仓库原创代码与配置）。
