@@ -12,6 +12,10 @@ namespace OV100_ExoAtmoLock
         [UI_Toggle(disabledText = "关闭", enabledText = "开启")]
         public bool enabledAutoLock = true;
 
+        [KSPField(isPersistant = true, guiActive = true, guiActiveEditor = true, guiName = "上升段自动锁舵面")]
+        [UI_Toggle(disabledText = "关闭", enabledText = "开启")]
+        public bool lockSurfacesDuringAscent = true;
+
         [KSPField(isPersistant = false, guiActive = true, guiActiveEditor = false, guiName = "锁控状态")]
         public string statusText = "大气层内 (正常)";
 
@@ -28,6 +32,8 @@ namespace OV100_ExoAtmoLock
         public float rs25BurnoutDelay = 1.5f;
 
         private float rs25CutoffTimer = 0f;
+        private float ascentSurfaceUnlockTimer = 0f;
+        private bool ascentSurfaceLockActive = false;
         private float armLabelTimer = 0f;
 
         public override void OnStart(StartState state)
@@ -355,7 +361,7 @@ namespace OV100_ExoAtmoLock
             }
         }
 
-        private void LockControlSurfaces()
+        private void LockControlSurfaces(string screenMsg, string logReason)
         {
             if (vessel == null || vessel.parts == null)
                 return;
@@ -399,14 +405,14 @@ namespace OV100_ExoAtmoLock
 
             savedSurfaceMask = sb.ToString();
             surfacesLocked = true;
-            Debug.Log($"[OV100_ExoAtmoLock] Locked {count} control surfaces outside atmosphere");
+            Debug.Log($"[OV100_ExoAtmoLock] Locked {count} control surfaces ({logReason})");
             ScreenMessages.PostScreenMessage(
-                "[OV-100 飞控] 已进入大气层外，机翼控制面已自动锁定",
+                screenMsg,
                 4.0f,
                 ScreenMessageStyle.UPPER_CENTER);
         }
 
-        private void RestoreControlSurfaces()
+        private void RestoreControlSurfaces(string screenMsg, string logReason)
         {
             if (vessel == null || vessel.parts == null)
                 return;
@@ -454,11 +460,42 @@ namespace OV100_ExoAtmoLock
             }
 
             surfacesLocked = false;
-            Debug.Log($"[OV100_ExoAtmoLock] Restored {restored} control surfaces on reentry");
+            Debug.Log($"[OV100_ExoAtmoLock] Restored {restored} control surfaces ({logReason})");
             ScreenMessages.PostScreenMessage(
-                "[OV-100 飞控] 已再入大气层，机翼控制面已自动恢复",
+                screenMsg,
                 4.0f,
                 ScreenMessageStyle.UPPER_CENTER);
+        }
+
+        private void CheckRS25State(out bool hasRS25, out bool anyBurning)
+        {
+            hasRS25 = false;
+            anyBurning = false;
+
+            if (vessel == null || vessel.parts == null)
+                return;
+
+            for (int i = 0; i < vessel.parts.Count; i++)
+            {
+                Part p = vessel.parts[i];
+                if (!IsRS25Part(p))
+                    continue;
+
+                hasRS25 = true;
+                List<ModuleEngines> engines = p.FindModulesImplementing<ModuleEngines>();
+                if (engines == null)
+                    continue;
+
+                for (int j = 0; j < engines.Count; j++)
+                {
+                    ModuleEngines eng = engines[j];
+                    if (eng != null && eng.isOperational && eng.EngineIgnited && !eng.flameout && eng.finalThrust >= 0.5f)
+                    {
+                        anyBurning = true;
+                        return;
+                    }
+                }
+            }
         }
 
         private void LockRS25Gimbals()
@@ -510,56 +547,66 @@ namespace OV100_ExoAtmoLock
             {
                 statusText = "已关闭";
                 rs25CutoffTimer = 0f;
+                ascentSurfaceUnlockTimer = 0f;
                 return;
             }
 
             bool outside = IsOutsideAtmosphere();
+            CheckRS25State(out bool hasRS25, out bool anyRS25Burning);
 
-            // A. Wing aerodynamic control surfaces (lock in vacuum, restore exact flags on reentry)
-            if (outside && !surfacesLocked)
+            // A. Ascent aerodynamic surface lock (pure TVC while RS-25 is burning)
+            if (lockSurfacesDuringAscent && anyRS25Burning)
             {
-                LockControlSurfaces();
+                ascentSurfaceLockActive = true;
+                ascentSurfaceUnlockTimer = 0f;
             }
-            else if (!outside && surfacesLocked)
+            else if (ascentSurfaceLockActive)
             {
-                RestoreControlSurfaces();
-            }
-
-            // B. RS-25 main engine gimbals (wait for MECO cutoff in vacuum, never auto-restore on reentry)
-            if (outside && !rs25Locked)
-            {
-                bool hasRS25 = false;
-                bool anyBurning = false;
-
-                if (vessel.parts != null)
+                if (!lockSurfacesDuringAscent)
                 {
-                    for (int i = 0; i < vessel.parts.Count; i++)
+                    ascentSurfaceLockActive = false;
+                    ascentSurfaceUnlockTimer = 0f;
+                }
+                else
+                {
+                    ascentSurfaceUnlockTimer += TimeWarp.fixedDeltaTime;
+                    if (ascentSurfaceUnlockTimer >= 1.5f)
                     {
-                        Part p = vessel.parts[i];
-                        if (!IsRS25Part(p))
-                            continue;
-
-                        hasRS25 = true;
-                        List<ModuleEngines> engines = p.FindModulesImplementing<ModuleEngines>();
-                        if (engines == null)
-                            continue;
-
-                        for (int j = 0; j < engines.Count; j++)
-                        {
-                            ModuleEngines eng = engines[j];
-                            if (eng != null && eng.isOperational && eng.EngineIgnited && !eng.flameout && eng.finalThrust >= 0.5f)
-                            {
-                                anyBurning = true;
-                                break;
-                            }
-                        }
-
-                        if (anyBurning)
-                            break;
+                        ascentSurfaceLockActive = false;
+                        ascentSurfaceUnlockTimer = 0f;
                     }
                 }
+            }
 
-                if (hasRS25 && !anyBurning)
+            // B. Wing aerodynamic control surfaces (lock in vacuum or during RS-25 ascent; save mask only on initial lock)
+            bool shouldLockSurfaces = outside || ascentSurfaceLockActive;
+            if (shouldLockSurfaces && !surfacesLocked)
+            {
+                if (outside)
+                {
+                    LockControlSurfaces("[OV-100 飞控] 已进入大气层外，机翼控制面已自动锁定", "outside atmosphere");
+                }
+                else
+                {
+                    LockControlSurfaces("[OV-100 飞控] 主引擎上升段，机翼气动舵面已自动锁定（纯矢量控姿）", "RS-25 ascent");
+                }
+            }
+            else if (!shouldLockSurfaces && surfacesLocked)
+            {
+                if (rs25Locked)
+                {
+                    RestoreControlSurfaces("[OV-100 飞控] 已再入大气层，机翼控制面已自动恢复", "on reentry");
+                }
+                else
+                {
+                    RestoreControlSurfaces("[OV-100 飞控] 主引擎已熄火，机翼气动舵面已自动恢复", "after RS-25 cutoff");
+                }
+            }
+
+            // C. RS-25 main engine gimbals (wait for MECO cutoff in vacuum, never auto-restore on reentry)
+            if (outside && !rs25Locked)
+            {
+                if (hasRS25 && !anyRS25Burning)
                 {
                     rs25CutoffTimer += TimeWarp.fixedDeltaTime;
                     if (rs25CutoffTimer >= rs25BurnoutDelay)
@@ -579,6 +626,8 @@ namespace OV100_ExoAtmoLock
 
             if (outside)
                 statusText = rs25Locked ? "大气外 (控制面/RS25均已锁)" : "大气外 (控制面已锁 / RS25待熄火)";
+            else if (ascentSurfaceLockActive)
+                statusText = "上升段 (气动舵面已锁 / 纯矢量控姿)";
             else
                 statusText = rs25Locked ? "再入大气 (控制面已恢复 / RS25保持锁定)" : "大气层内 (控制面/RS25正常)";
         }
